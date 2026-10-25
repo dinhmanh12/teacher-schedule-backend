@@ -44,11 +44,8 @@ const PORT = Number(process.env.PORT || 4000);
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes("render.com")
-    ? { rejectUnauthorized: false }
-    : false,
-  connectionTimeoutMillis: 15000,
-  idleTimeoutMillis: 30000,
+  ssl: { rejectUnauthorized: false },
+  connectionTimeoutMillis: 20000,
 });
 
 const q = async (text, params = []) => {
