@@ -20,6 +20,7 @@ import {
   generateLessons,
   getLesson,
   listAttendance,
+  isMainSchedule,
   listLessons,
   markLesson,
   setStudentActive,
@@ -545,7 +546,8 @@ app.get(
   route(async (_, res) => {
     res.json(
       await q(
-        `${scheduleQuery} ORDER BY array_position($1::text[], s.day), s.time, st.name`,
+        `${scheduleQuery} WHERE ${isMainSchedule}
+         ORDER BY array_position($1::text[], s.day), s.time, st.name`,
         [DAY_NAMES]
       )
     );

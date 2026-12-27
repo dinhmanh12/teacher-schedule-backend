@@ -46,6 +46,45 @@ const attendanceFrom = `
   LEFT JOIN schedules s ON s.id = a.schedule_id
 `;
 
+/*
+ * Bản cũ cho phép tạo cùng một lịch nhiều lần, nên một buổi có thể nằm nhiều
+ * dòng trong database và bị tính tiền nhiều lần. Chỉ một dòng được dùng:
+ * dòng đã điểm danh, nếu có nhiều thì dòng tạo trước.
+ */
+const sameLesson = `
+  t.student_id = l.student_id
+  AND t.lesson_date = l.lesson_date
+  AND BTRIM(t.time) = BTRIM(l.time)
+  AND LOWER(BTRIM(t.subject)) = LOWER(BTRIM(l.subject))
+  AND t.id <> l.id
+`;
+
+const isMainLesson = `
+  NOT EXISTS (
+    SELECT 1 FROM lessons t
+    WHERE ${sameLesson}
+      AND t.cancelled = false
+      AND (t.status <> 'pending', -t.id) > (l.status <> 'pending', -l.id)
+  )
+`;
+
+// Khi giáo viên sửa một buổi, các dòng trùng của nó được dọn luôn.
+async function dropDuplicates(q, id) {
+  const rows = await q(
+    `
+    UPDATE lessons t
+    SET cancelled=true, status='pending'
+    FROM lessons l
+    WHERE l.id=$1 AND ${sameLesson} AND t.cancelled=false
+    RETURNING t.id
+    `,
+    [id]
+  );
+  await q("DELETE FROM attendance WHERE lesson_id = ANY($1::int[])", [
+    rows.map((x) => x.id),
+  ]);
+}
+
 export async function listLessons(q, { from, to, studentId = null }) {
   return q(
     `
@@ -54,6 +93,7 @@ export async function listLessons(q, { from, to, studentId = null }) {
     JOIN students st ON st.id = l.student_id
     WHERE l.lesson_date BETWEEN $1::date AND $2::date
       AND l.cancelled = false
+      AND ${isMainLesson}
       AND ($3::int IS NULL OR l.student_id = $3::int)
     ORDER BY l.lesson_date, l.time, st.name
     `,
@@ -136,6 +176,37 @@ const removeUpcoming = (q, scheduleId) =>
     [scheduleId, today()]
   );
 
+/* Lịch cố định trùng y hệt (xem sameLesson): chỉ dùng lịch tạo trước. */
+const sameSchedule = `
+  t.student_id = s.student_id
+  AND t.day = s.day
+  AND BTRIM(t.time) = BTRIM(s.time)
+  AND LOWER(BTRIM(t.subject)) = LOWER(BTRIM(s.subject))
+  AND (s.end_date IS NULL OR t.start_date IS NULL OR t.start_date <= s.end_date)
+  AND (t.end_date IS NULL OR s.start_date IS NULL OR s.start_date <= t.end_date)
+`;
+
+export const isMainSchedule = `
+  NOT EXISTS (SELECT 1 FROM schedules t WHERE ${sameSchedule} AND t.id < s.id)
+`;
+
+async function dropDuplicateSchedules(q, id) {
+  const rows = await q(
+    `
+    SELECT t.id FROM schedules s
+    JOIN schedules t ON ${sameSchedule} AND t.id <> s.id
+    WHERE s.id=$1
+    `,
+    [id]
+  );
+
+  for (const row of rows) {
+    await freezePast(q, row.id);
+    await removeUpcoming(q, row.id);
+    await q("DELETE FROM schedules WHERE id=$1", [row.id]);
+  }
+}
+
 /*
  * Một học sinh không thể có hai lịch cố định chồng giờ trong cùng một thứ.
  */
@@ -200,6 +271,7 @@ export async function createSchedule(q, schedule) {
  * Sửa lịch cố định: thay đổi áp dụng từ hôm nay, buổi đã qua giữ nguyên.
  */
 export async function updateSchedule(q, id, schedule) {
+  await dropDuplicateSchedules(q, id);
   await assertNoScheduleConflict(q, schedule, id);
   await freezePast(q, id);
 
@@ -248,6 +320,7 @@ export async function updateSchedule(q, id, schedule) {
  * Buổi đã qua và buổi đã điểm danh được giữ lại để tính học phí.
  */
 export async function deleteSchedule(q, id) {
+  await dropDuplicateSchedules(q, id);
   await freezePast(q, id);
   await removeUpcoming(q, id);
   await q("DELETE FROM schedules WHERE id=$1", [id]);
@@ -317,6 +390,7 @@ export async function updateLesson(q, id, changes) {
 
   if (lesson.cancelled) throw httpError(404, "Buổi học này đã bị xóa.");
 
+  await dropDuplicates(q, id);
   await generateLessons(q, {
     from: changes.lessonDate,
     to: changes.lessonDate,
@@ -386,24 +460,13 @@ export async function updateLesson(q, id, changes) {
   return getLesson(q, id);
 }
 
-/*
- * Xóa một buổi, kèm các bản trùng y hệt do bản cũ tạo ra khi bấm hai lần.
- */
+/* Xóa một buổi, kèm các dòng trùng của nó. */
 export async function cancelLesson(q, id) {
-  const lesson = await getLesson(q, id);
-
-  await q(
-    `
-    UPDATE lessons
-    SET cancelled=true, status='pending'
-    WHERE id=$1
-       OR (
-         student_id=$2 AND lesson_date=$3::date AND time=$4
-         AND LOWER(subject)=LOWER($5) AND status='pending'
-       )
-    `,
-    [id, lesson.studentId, lesson.lessonDate, lesson.time, lesson.subject]
-  );
+  await getLesson(q, id);
+  await dropDuplicates(q, id);
+  await q("UPDATE lessons SET cancelled=true, status='pending' WHERE id=$1", [
+    id,
+  ]);
   await q("DELETE FROM attendance WHERE lesson_id=$1", [id]);
 }
 
@@ -416,6 +479,8 @@ export async function markLesson(q, { lessonId, status, note }) {
   const lesson = await getLesson(q, lessonId);
 
   if (lesson.cancelled) throw httpError(404, "Buổi học này đã bị xóa.");
+
+  await dropDuplicates(q, lessonId);
 
   let fee = lesson.fee;
 
@@ -498,6 +563,7 @@ export async function listAttendance(q, { from, to, studentId }) {
     WHERE ($1::date IS NULL OR a.lesson_date >= $1::date)
       AND ($2::date IS NULL OR a.lesson_date <= $2::date)
       AND ($3::int IS NULL OR a.student_id = $3::int)
+      AND (l.id IS NULL OR ${isMainLesson})
     ORDER BY a.lesson_date DESC, a.id DESC
     `,
     [from, to, studentId]
