@@ -12,6 +12,7 @@ import {
 import { connect } from "./db.js";
 import * as valid from "./http.js";
 import { errorHandler, httpError, route } from "./http.js";
+import { keepAwake } from "./keep-awake.js";
 import {
   assertNoLessonConflict,
   cancelLesson,
@@ -1038,6 +1039,7 @@ app.use(errorHandler);
 
 const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`Teacher Schedule API: http://localhost:${PORT} (${db.name})`);
+  keepAwake();
 
   if (!authEnabled) {
     console.log(
