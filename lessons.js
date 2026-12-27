@@ -154,7 +154,7 @@ export async function generateLessons(
  * Ghi lại các buổi đã qua trước khi lịch thay đổi, để lịch sử không bị
  * tính lại theo thông tin mới.
  */
-async function freezePast(q, scheduleId) {
+export async function freezePast(q, scheduleId) {
   const [schedule] = await q(
     `SELECT start_date::text AS "startDate" FROM schedules WHERE id=$1`,
     [scheduleId]
@@ -336,10 +336,17 @@ export async function setStudentActive(q, studentId, active) {
   ]);
 
   if (!active) {
-    for (const { id } of schedules) {
-      await freezePast(q, id);
-      await removeUpcoming(q, id);
-    }
+    for (const { id } of schedules) await freezePast(q, id);
+
+    // Gồm cả buổi lẻ. Buổi đã hủy vẫn phải là buổi đã hủy khi học lại.
+    await q(
+      `
+      DELETE FROM lessons
+      WHERE student_id=$1 AND status='pending'
+        AND lesson_date >= $2::date AND cancelled=false
+      `,
+      [studentId, today()]
+    );
   }
 
   await q("UPDATE students SET active=$1 WHERE id=$2", [active, studentId]);

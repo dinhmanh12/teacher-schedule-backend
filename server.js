@@ -17,6 +17,7 @@ import {
   cancelLesson,
   createSchedule,
   deleteSchedule,
+  freezePast,
   generateLessons,
   getLesson,
   listAttendance,
@@ -495,6 +496,11 @@ app.put(
       const newTime = `${slot.startTime} - ${slot.endTime}`;
 
       if (oldTime !== newTime) {
+        const affected = await run("SELECT id FROM schedules WHERE time=$1", [
+          oldTime,
+        ]);
+        for (const { id } of affected) await freezePast(run, id);
+
         await run("UPDATE schedules SET time=$1 WHERE time=$2", [
           newTime,
           oldTime,

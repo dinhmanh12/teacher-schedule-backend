@@ -110,6 +110,19 @@ test("dữ liệu sai trả về lỗi rõ ràng và không làm sập server", 
     404
   );
   assert.equal((await call("GET", "/lessons?from=abc")).status, 400);
+
+  const broken = await fetch(`http://localhost:${PORT}/api/students`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{x",
+  });
+  assert.equal(broken.status, 400);
+  assert.match((await broken.json()).message, /không hợp lệ/);
+
+  // Cùng tên, khác cách mã hóa dấu (máy Mac và Windows).
+  await ok("POST", "/classes", { name: "Lớp Tối".normalize("NFC") });
+  const other = { name: "Lớp Tối".normalize("NFD") };
+  assert.equal((await call("POST", "/classes", other)).status, 409);
   assert.equal((await call("GET", "/health")).status, 200);
 });
 
@@ -284,6 +297,30 @@ test("tạm nghỉ gỡ buổi sắp tới, học lại thì có lại", async (
   assert.equal((await lessonsOf(student, ...range)).length, 4);
 });
 
+test("tạm nghỉ gỡ cả buổi lẻ, học lại không làm sống lại buổi đã xóa", async () => {
+  const student = await newStudent();
+  const startDate = addDays(today(), 1);
+  const endDate = addDays(startDate, 13);
+  await recurring(student, { startDate, endDate, dayOfWeek: isoDay(startDate) });
+  await ok("POST", "/lessons", {
+    studentId: student.id,
+    lessonDate: addDays(startDate, 2),
+    time: TIME,
+    subject: "Toán",
+  });
+  const [first] = await lessonsOf(student, startDate, endDate);
+  await ok("DELETE", `/lessons/${first.id}`);
+
+  await ok("PUT", `/students/${student.id}`, { ...student, active: false });
+  assert.equal((await lessonsOf(student, startDate, endDate)).length, 0);
+
+  await ok("PUT", `/students/${student.id}`, { ...student, active: true });
+  assert.deepEqual(
+    (await lessonsOf(student, startDate, endDate)).map((x) => x.lessonDate),
+    [addDays(startDate, 7)]
+  );
+});
+
 test("đổi giờ khung giờ kéo theo lịch sắp tới", async () => {
   const slot = await ok("POST", "/time-slots", {
     name: "Tối",
@@ -305,6 +342,31 @@ test("đổi giờ khung giờ kéo theo lịch sắp tới", async () => {
   });
   const [lesson] = await lessonsOf(student, startDate, startDate);
   assert.equal(lesson.time, "18:30 - 19:30");
+});
+
+test("đổi giờ khung giờ không đổi giờ các buổi đã qua", async () => {
+  const student = await newStudent();
+  const past = addDays(today(), -7);
+  const slot = await ok("POST", "/time-slots", {
+    name: "Khuya",
+    startTime: "20:00",
+    endTime: "21:00",
+  });
+  await recurring(student, {
+    startDate: past,
+    endDate: addDays(today(), 6),
+    dayOfWeek: isoDay(past),
+    time: "20:00 - 21:00",
+  });
+  await ok("PUT", `/time-slots/${slot.id}`, {
+    ...slot,
+    startTime: "20:30",
+    endTime: "21:30",
+  });
+  const times = (await lessonsOf(student, past, addDays(today(), 6))).map(
+    (x) => x.time
+  );
+  assert.deepEqual(times, ["20:00 - 21:00", "20:30 - 21:30"]);
 });
 
 test("link phụ huynh chỉ có lịch, không lộ học phí", async () => {
@@ -354,3 +416,28 @@ test("mật khẩu quản trị chặn dữ liệu, không chặn link phụ huy
   const forged = { Authorization: `Bearer 9999999999999.${"0".repeat(64)}` };
   assert.equal((await call("GET", "/students", null, forged)).status, 401);
 });
+
+test(
+  "database ngắt kết nối giữa chừng không làm sập server",
+  { skip: !process.env.TEST_DATABASE_URL && "cần TEST_DATABASE_URL" },
+  async () => {
+    const { default: pg } = await import("pg");
+    const db = new pg.Client(process.env.TEST_DATABASE_URL);
+    await db.connect();
+    await db.query("BEGIN; LOCK TABLE lessons IN ACCESS EXCLUSIVE MODE");
+
+    const { token } = await ok("POST", "/login", { password: "bi-mat" });
+    const request = call("DELETE", "/lessons/1", null, {
+      Authorization: `Bearer ${token}`,
+    });
+    await new Promise((r) => setTimeout(r, 500));
+    await db.query(`
+      SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+      WHERE datname = current_database() AND wait_event_type = 'Lock'
+    `);
+    assert.equal((await request).status, 500);
+    await db.query("ROLLBACK");
+    await db.end();
+    assert.equal((await call("GET", "/health")).status, 200);
+  }
+);

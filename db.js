@@ -62,6 +62,14 @@ async function connectPostgres(connectionString) {
     exec: (text) => pool.query(text),
     tx: async (work) => {
       const client = await pool.connect();
+      let broken;
+
+      // Database ngắt kết nối giữa chừng (Neon ngủ, bảo trì): không có dòng này
+      // thì cả server sập theo thay vì chỉ một yêu cầu bị lỗi.
+      const onError = (error) => {
+        broken = error;
+      };
+      client.on("error", onError);
 
       try {
         await client.query("BEGIN");
@@ -71,10 +79,11 @@ async function connectPostgres(connectionString) {
         await client.query("COMMIT");
         return result;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => {});
+        await client.query("ROLLBACK").catch(onError);
         throw error;
       } finally {
-        client.release();
+        client.off("error", onError);
+        client.release(broken);
       }
     },
     close: () => pool.end(),

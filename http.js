@@ -14,7 +14,8 @@ export const route = (handler) => (req, res, next) =>
 /* ----------------------- Kiểm tra dữ liệu đầu vào ----------------------- */
 
 export function text(value, label, { required = false, max = 2000 } = {}) {
-  const result = String(value ?? "").trim();
+  // NFC: cùng một chữ có dấu gõ từ hai máy khác nhau phải là một chữ.
+  const result = String(value ?? "").normalize("NFC").trim();
 
   if (required && !result) throw httpError(400, `Vui lòng nhập ${label}.`);
   if (result.length > max) throw httpError(400, `Nội dung ${label} quá dài.`);
@@ -88,6 +89,10 @@ export function errorHandler(error, req, res, next) {
 
   if (error.type === "entity.too.large") {
     return res.status(413).json({ message: "Dữ liệu gửi lên quá lớn." });
+  }
+
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).json({ message: "Dữ liệu gửi lên không hợp lệ." });
   }
 
   const [status, message] = error.status

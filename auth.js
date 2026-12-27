@@ -54,14 +54,22 @@ export function authStatus(req, res) {
   });
 }
 
+/*
+ * Render đứng sau Cloudflare nên req.ip là địa chỉ của Cloudflare, nhiều người
+ * dùng chung: một người lạ gõ sai có thể khóa luôn giáo viên.
+ */
+const clientIp = (req) =>
+  (process.env.RENDER && req.get("cf-connecting-ip")) || req.ip;
+
 export function login(req, res) {
   const now = Date.now();
+  const ip = clientIp(req);
 
-  for (const [ip, entry] of failures) {
-    if (now - entry.since > FAILURE_WINDOW) failures.delete(ip);
+  for (const [key, entry] of failures) {
+    if (now - entry.since > FAILURE_WINDOW) failures.delete(key);
   }
 
-  const entry = failures.get(req.ip) || { count: 0, since: now };
+  const entry = failures.get(ip) || { count: 0, since: now };
 
   if (entry.count >= MAX_FAILURES) {
     return res.status(429).json({
@@ -70,11 +78,11 @@ export function login(req, res) {
   }
 
   if (!authEnabled || !safeEqual(req.body?.password ?? "", PASSWORD)) {
-    failures.set(req.ip, { ...entry, count: entry.count + 1 });
+    failures.set(ip, { ...entry, count: entry.count + 1 });
     return res.status(401).json({ message: "Mật khẩu không đúng." });
   }
 
-  failures.delete(req.ip);
+  failures.delete(ip);
 
   const expires = String(now + SESSION_DAYS * 86400000);
   res.json({ token: `${expires}.${sign(expires)}` });
